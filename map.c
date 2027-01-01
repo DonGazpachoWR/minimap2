@@ -177,6 +177,7 @@ static mm128_t *collect_seed_hits(void *km, const mm_mapopt_t *opt, int max_occ,
 		mm_seed_t *q = &m[i];
 		const uint64_t *r = q->cr;
 		uint32_t k;
+		if (i + 8 < n_m) __builtin_prefetch(q[8].cr);
 		for (k = 0; k < q->n; ++k) {
 			int32_t is_self, rpos = (uint32_t)r[k] >> 1;
 			mm128_t *p;

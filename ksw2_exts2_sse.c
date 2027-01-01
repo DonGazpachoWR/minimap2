@@ -21,6 +21,45 @@
 #endif
 #endif
 
+// Bases of the splice signals. TODO: this assumes 0/1/2/3 encoding! Each row: the two bases of the main signal, the two bases next to it that give the
+// best score, the two bases of the GC-AG signal and the two of the AT-AC signal (KSW_NO_BASE if there is not one).
+#define KSW_NO_BASE 0x80
+static const uint8_t ksw_site_pat[2][2][2][8] = { // [reversed target][reverse strand][acceptor]
+	{{{ 2, 3, 0, 2, 2, 1, 0, 3 },                       // |GTr, |GC, |AT
+	  { 0, 2, 1, 3, KSW_NO_BASE, KSW_NO_BASE, 0, 1 }},  // yAG|, .AC|
+	 {{ 1, 3, 0, 2, KSW_NO_BASE, KSW_NO_BASE, 2, 3 },   // |CTr, |GT: revcomp of yAG| and .AC|
+	  { 0, 1, 1, 3, 2, 1, 0, 3 }}},                     // yAC|, .GC|, .AT|: revcomp of |GTr, |GC and |AT
+	{{{ 2, 0, 1, 3, KSW_NO_BASE, KSW_NO_BASE, 1, 0 },   // |GAy, |CA: reverse of yAG| and .AC|
+	  { 3, 2, 0, 2, 1, 2, 3, 0 }},                      // rTG|, .CG|, .TA|: reverse of |GTr, |GC and |AT
+	 {{ 1, 0, 1, 3, 1, 2, 3, 0 },                       // |CAy, |CG, |TA: complement of |GTr, |GC and |AT
+	  { 3, 1, 0, 2, KSW_NO_BASE, KSW_NO_BASE, 3, 2 }}}  // rTC|, .TG|: complement of yAG| and .AC|
+};
+
+// Set out[0..n-1] from the bases b1, b2 (the signal) and b3 (the one next to it). It doesn't read or write beyond n.
+static void ksw_site_scores(int n, const uint8_t *b1, const uint8_t *b2, const uint8_t *b3, const uint8_t *pat, const int *sp, int8_t *out)
+{
+	int t;
+	__m128i c[8], s0 = _mm_set1_epi8(-sp[0]), s1 = _mm_set1_epi8(-sp[1]), s2 = _mm_set1_epi8(-sp[2]), s3 = _mm_set1_epi8(-sp[3]);
+	for (t = 0; t < 8; ++t) c[t] = _mm_set1_epi8(pat[t]);
+	for (t = 0; t + 16 <= n; t += 16) {
+		__m128i x1 = _mm_loadu_si128((const __m128i*)&b1[t]), x2 = _mm_loadu_si128((const __m128i*)&b2[t]), x3 = _mm_loadu_si128((const __m128i*)&b3[t]);
+		__m128i m0 = _mm_and_si128(_mm_cmpeq_epi8(x1, c[0]), _mm_cmpeq_epi8(x2, c[1])); // the three signals are exclusive
+		__m128i m1 = _mm_and_si128(_mm_cmpeq_epi8(x1, c[4]), _mm_cmpeq_epi8(x2, c[5]));
+		__m128i m2 = _mm_and_si128(_mm_cmpeq_epi8(x1, c[6]), _mm_cmpeq_epi8(x2, c[7]));
+		__m128i best = _mm_or_si128(_mm_cmpeq_epi8(x3, c[2]), _mm_cmpeq_epi8(x3, c[3]));
+		__m128i z = _mm_andnot_si128(_mm_or_si128(m0, _mm_or_si128(m1, m2)), s3);
+		z = _mm_or_si128(z, _mm_and_si128(m0, _mm_andnot_si128(best, s0)));
+		z = _mm_or_si128(z, _mm_or_si128(_mm_and_si128(m1, s1), _mm_and_si128(m2, s2)));
+		_mm_storeu_si128((__m128i*)&out[t], z);
+	}
+	for (; t < n; ++t) {
+		if (b1[t] == pat[0] && b2[t] == pat[1]) out[t] = b3[t] == pat[2] || b3[t] == pat[3]? 0 : -sp[0];
+		else if (b1[t] == pat[4] && b2[t] == pat[5]) out[t] = -sp[1];
+		else if (b1[t] == pat[6] && b2[t] == pat[7]) out[t] = -sp[2];
+		else out[t] = -sp[3];
+	}
+}
+
 #ifdef KSW_CPU_DISPATCH
 #ifdef __SSE4_1__
 void ksw_exts2_sse41(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
@@ -117,10 +156,11 @@ void ksw_exts2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	for (t = 0; t < qlen; ++t) qr[t] = query[qlen - 1 - t];
 	memcpy(sf, target, tlen);
 
-	// set the donor and acceptor arrays. TODO: this assumes 0/1/2/3 encoding!
+	// set the donor and acceptor arrays
 	if (flag & (KSW_EZ_SPLICE_FOR|KSW_EZ_SPLICE_REV)) {
 		const int sp0[4] = { 8, 15, 21, 30 };
 		int sp[4];
+		const uint8_t (*pat)[8];
 		if (flag & KSW_EZ_SPLICE_CMPLX) {
 			for (t = 0; t < 4; ++t)
 				sp[t] = (int)((double)sp0[t] / 3. + .499);
@@ -130,65 +170,9 @@ void ksw_exts2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 		}
 		memset(donor,    -sp[3], tlen_ * 16);
 		memset(acceptor, -sp[3], tlen_ * 16);
-		if (!(flag & KSW_EZ_REV_CIGAR)) {
-			for (t = 0; t < tlen - 4; ++t) {
-				int z = 3;
-				if (flag & KSW_EZ_SPLICE_FOR) {
-					if (target[t+1] == 2 && target[t+2] == 3)             // |GT.
-						z = target[t+3] == 0 || target[t+3] == 2? -1 : 0; // |GTr or not
-					else if (target[t+1] == 2 && target[t+2] == 1) z = 1; // |GC.
-					else if (target[t+1] == 0 && target[t+2] == 3) z = 2; // |AT.
-				} else if (flag & KSW_EZ_SPLICE_REV) {
-					if (target[t+1] == 1 && target[t+2] == 3)             // |CT. (revcomp of .AG|)
-						z = target[t+3] == 0 || target[t+3] == 2? -1 : 0;
-					else if (target[t+1] == 2 && target[t+2] == 3) z = 2; // |GT. (revcomp of .AC|)
-				}
-				((int8_t*)donor)[t] = z < 0? 0 : -sp[z];
-			}
-			for (t = 2; t < tlen; ++t) {
-				int z = 3;
-				if (flag & KSW_EZ_SPLICE_FOR) {
-					if (target[t-1] == 0 && target[t] == 2)               // .AG|
-						z = target[t-2] == 1 || target[t-2] == 3? -1 : 0; // yAG| or not
-					else if (target[t-1] == 0 && target[t] == 1) z = 2;   // .AC|
-				} else if (flag & KSW_EZ_SPLICE_REV) {
-					if (target[t-1] == 0 && target[t] == 1)               // .AC| (revcomp of |GT.)
-						z = target[t-2] == 1 || target[t-2] == 3? -1 : 0; // yAC| or not
-					else if (target[t-1] == 2 && target[t] == 1) z = 1;   // .GC| (revcomp of |GC.)
-					else if (target[t-1] == 0 && target[t] == 3) z = 2;   // .AT| (revcomp of |AT.)
-				}
-				((int8_t*)acceptor)[t] = z < 0? 0 : -sp[z];
-			}
-		} else {
-			for (t = 0; t < tlen - 4; ++t) {
-				int z = 3;
-				if (flag & KSW_EZ_SPLICE_FOR) {
-					if (target[t+1] == 2 && target[t+2] == 0)             // |GA. (rev of .AG|)
-						z = target[t+3] == 1 || target[t+3] == 3? -1 : 0;
-					else if (target[t+1] == 1 && target[t+2] == 0) z = 2; // |CA. (rev of .AC|)
-				} else if (flag & KSW_EZ_SPLICE_REV) {
-					if (target[t+1] == 1 && target[t+2] == 0)             // |CA. (comp of |GT.)
-						z = target[t+3] == 1 || target[t+3] == 3? -1 : 0;
-					else if (target[t+1] == 1 && target[t+2] == 2) z = 1; // |CG. (comp of |GC.)
-					else if (target[t+1] == 3 && target[t+2] == 0) z = 2; // |TA. (comp of |AT.)
-				}
-				((int8_t*)donor)[t] = z < 0? 0 : -sp[z];
-			}
-			for (t = 2; t < tlen; ++t) {
-				int z = 3;
-				if (flag & KSW_EZ_SPLICE_FOR) {
-					if (target[t-1] == 3 && target[t] == 2)               // .TG| (rev of |GT.)
-						z = target[t-2] == 0 || target[t-2] == 2? -1 : 0;
-					else if (target[t-1] == 1 && target[t] == 2) z = 1;   // .CG| (rev of |GC.)
-					else if (target[t-1] == 3 && target[t] == 0) z = 2;   // .TA| (rev of |AT.)
-				} else if (flag & KSW_EZ_SPLICE_REV) {
-					if (target[t-1] == 3 && target[t] == 1)               // .TC| (comp of .AG|)
-						z = target[t-2] == 0 || target[t-2] == 2? -1 : 0;
-					else if (target[t-1] == 3 && target[t] == 2) z = 2;   // .TG| (comp of .AC|)
-				}
-				((int8_t*)acceptor)[t] = z < 0? 0 : -sp[z];
-			}
-		}
+		pat = &ksw_site_pat[!!(flag & KSW_EZ_REV_CIGAR)][!(flag & KSW_EZ_SPLICE_FOR)][0];
+		if (tlen > 4) ksw_site_scores(tlen - 4, target + 1, target + 2, target + 3, pat[0], sp, (int8_t*)donor);
+		if (tlen > 2) ksw_site_scores(tlen - 2, target + 1, target + 2, target, pat[1], sp, (int8_t*)acceptor + 2);
 	}
 
 	if (junc && (flag & KSW_EZ_SPLICE_SCORE)) { // junc[] keeps the donor score

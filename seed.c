@@ -27,6 +27,8 @@ void mm_seed_mz_flt(void *km, mm128_v *mv, int32_t q_occ_max, float q_occ_frac)
 	mv->n = j;
 }
 
+#define MM_PREFETCH_DIST 8 // minimizers between the steps of mm_idx_prefetch() and the lookup
+
 mm_seed_t *mm_seed_collect_all(void *km, const mm_idx_t *mi, const mm128_v *mv, int32_t *n_m_)
 {
 	mm_seed_t *m;
@@ -38,7 +40,10 @@ mm_seed_t *mm_seed_collect_all(void *km, const mm_idx_t *mi, const mm128_v *mv, 
 		mm_seed_t *q;
 		mm128_t *p = &mv->a[i];
 		uint32_t q_pos = (uint32_t)p->y, q_span = p->x & 0xff;
-		int t;
+		int t, j;
+		for (j = 0; j < 3; ++j)
+			if (i + (3 - j) * MM_PREFETCH_DIST < mv->n)
+				mm_idx_prefetch(mi, p[(3 - j) * MM_PREFETCH_DIST].x>>8, j);
 		cr = mm_idx_get(mi, p->x>>8, &t);
 		if (t == 0) continue;
 		q = &m[k++];

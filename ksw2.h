@@ -150,7 +150,20 @@ static inline void ksw_backtrack(void *km, int is_rot, int is_rev, int min_intro
 		if (force_state >= 0) state = force_state;
 		if (state == 0) cigar = ksw_push_cigar(km, &n_cigar, &m_cigar, cigar, KSW_CIGAR_MATCH, 1), --i, --j;
 		else if (state == 1 || (state == 3 && min_intron_len <= 0)) cigar = ksw_push_cigar(km, &n_cigar, &m_cigar, cigar, KSW_CIGAR_DEL, 1), --i;
-		else if (state == 3 && min_intron_len > 0) cigar = ksw_push_cigar(km, &n_cigar, &m_cigar, cigar, KSW_CIGAR_N_SKIP, 1), --i;
+		else if (state == 3 && min_intron_len > 0) {
+			int i1 = i--;
+			if (is_rot) { // go through the intron while the state stays the same, without adding each base to the CIGAR
+				for (; i >= 0; --i) {
+					const uint8_t *z;
+					r = i + j;
+					if (i < off[r] || (off_end && i > off_end[r])) break;
+					z = &p[(size_t)r * n_col + i - off[r]];
+					if (!(*z >> 5 & 1)) break;
+					if (r >= 32) __builtin_prefetch(z - (size_t)n_col * 32);
+				}
+			}
+			cigar = ksw_push_cigar(km, &n_cigar, &m_cigar, cigar, KSW_CIGAR_N_SKIP, i1 - i);
+		}
 		else cigar = ksw_push_cigar(km, &n_cigar, &m_cigar, cigar, KSW_CIGAR_INS, 1), --j;
 	}
 	if (i >= 0) cigar = ksw_push_cigar(km, &n_cigar, &m_cigar, cigar, min_intron_len > 0 && i >= min_intron_len? KSW_CIGAR_N_SKIP : KSW_CIGAR_DEL, i + 1); // first deletion

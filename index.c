@@ -90,6 +90,24 @@ void mm_idx_destroy(mm_idx_t *mi)
 	free(mi->B); free(mi->S); free(mi);
 }
 
+void mm_idx_prefetch(const mm_idx_t *mi, uint64_t minier, int step)
+{ // step 0 loads the bucket, step 1 the header of its hash table and step 2 the entry of the minimizer
+	const mm_idx_bucket_t *b = &mi->B[minier&((1<<mi->b) - 1)];
+	const idxhash_t *h;
+	if (step == 0) {
+		__builtin_prefetch(&b->h);
+	} else if ((h = (const idxhash_t*)b->h) == 0) {
+		return;
+	} else if (step == 1) {
+		__builtin_prefetch(h);
+	} else if (h->n_buckets) {
+		khint_t k = idx_hash(minier>>mi->b<<1) & (h->n_buckets - 1); // as in kh_get()
+		__builtin_prefetch(&h->flags[k>>4]);
+		__builtin_prefetch(&h->keys[k]);
+		__builtin_prefetch(&h->vals[k]);
+	}
+}
+
 const uint64_t *mm_idx_get(const mm_idx_t *mi, uint64_t minier, int *n)
 {
 	int mask = (1<<mi->b) - 1;
@@ -161,6 +179,15 @@ int mm_idx_name2id(const mm_idx_t *mi, const char *name)
 	return k == kh_end(h)? -1 : kh_val(h, k);
 }
 
+static inline uint64_t mm_seq4_get8(const uint32_t *S, uint64_t i)
+{ // eight bases from i, which must be a multiple of 8, one per byte; the first one is in the lowest byte
+	uint64_t x = S[i>>3];
+	x = (x | x<<16) & 0x0000FFFF0000FFFFULL;
+	x = (x | x<<8)  & 0x00FF00FF00FF00FFULL;
+	x = (x | x<<4)  & 0x0F0F0F0F0F0F0F0FULL;
+	return x;
+}
+
 int mm_idx_getseq(const mm_idx_t *mi, uint32_t rid, uint32_t st, uint32_t en, uint8_t *seq)
 {
 	uint64_t i, st1, en1;
@@ -168,7 +195,15 @@ int mm_idx_getseq(const mm_idx_t *mi, uint32_t rid, uint32_t st, uint32_t en, ui
 	if (en > mi->seq[rid].len) en = mi->seq[rid].len;
 	st1 = mi->seq[rid].offset + st;
 	en1 = mi->seq[rid].offset + en;
-	for (i = st1; i < en1; ++i)
+	for (i = st1; i < en1 && (i&7); ++i)
+		seq[i - st1] = mm_seq4_get(mi->S, i);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	for (; i + 8 <= en1; i += 8) {
+		uint64_t x = mm_seq4_get8(mi->S, i);
+		memcpy(&seq[i - st1], &x, 8);
+	}
+#endif
+	for (; i < en1; ++i)
 		seq[i - st1] = mm_seq4_get(mi->S, i);
 	return en - st;
 }
