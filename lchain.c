@@ -6,6 +6,11 @@
 #include "kalloc.h"
 #include "krmq.h"
 
+#ifdef KSW_CPU_DISPATCH // in ksw2_dispatch.c; return 0 if the CPU has no wide vectors
+int mg_lchain_fill(void *km, int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, float chn_pen_gap, float chn_pen_skip, int is_cdna,
+				   int64_t n, const mm128_t *a, int32_t *f, int64_t *p, int32_t *v, int32_t *t);
+#endif
+
 static int64_t mg_chain_bk_end(int32_t max_drop, const mm128_t *z, const int32_t *f, const int64_t *p, int32_t *t, int64_t k)
 {
 	int64_t i = z[k].y, end_i = -1, max_i = i;
@@ -137,6 +142,26 @@ static inline int32_t comput_sc(const mm128_t *ai, const mm128_t *aj, int32_t ma
 	return sc;
 }
 
+/* Drop the anchors that are too far from the rest to be in a chain with a score of _min_sc_ or more. The score of a
+ * chain is not higher than the sum of the spans of its anchors, nor than its length on the reference. */
+static int64_t mg_prune(int32_t max_dist_x, int32_t min_sc, int64_t n, mm128_t *a)
+{
+	int64_t i, st, k;
+	int32_t sum = 0, max = 0;
+	for (i = st = k = 0; i < n; ++i) {
+		int32_t span = a[i].y>>32&0xff;
+		sum += span, max = max > span? max : span;
+		if (i == n - 1 || a[i+1].x - a[i].x > (uint64_t)max_dist_x) { // also true between chromosomes
+			if (sum >= min_sc && (int64_t)(a[i].x - a[st].x) + max >= min_sc) {
+				if (k != st) memmove(&a[k], &a[st], (i + 1 - st) * sizeof(mm128_t));
+				k += i + 1 - st;
+			}
+			st = i + 1, sum = max = 0;
+		}
+	}
+	return k;
+}
+
 /* Input:
  *   a[].x: rev<<63 | tid<<32 | tpos
  *   a[].y: flags<<40 | q_span<<32 | q_pos
@@ -160,13 +185,27 @@ mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int 
 	if (max_dist_x < bw) max_dist_x = bw;
 	if (max_dist_y < bw && !is_cdna) max_dist_y = bw;
 	if (is_cdna) max_drop = INT32_MAX;
+	if (n_seg == 1 && chn_pen_gap >= 0.0f && chn_pen_skip >= 0.0f) {
+		n = mg_prune(max_dist_x, min_sc, n, a);
+		if (n == 0) {
+			kfree(km, a);
+			return 0;
+		}
+	}
 	p = Kmalloc(km, int64_t, n);
 	f = Kmalloc(km, int32_t, n);
 	v = Kmalloc(km, int32_t, n);
 	t = Kcalloc(km, int32_t, n);
 
 	// fill the score and backtrack arrays
-	for (i = 0, max_ii = -1; i < n; ++i) {
+#ifdef KSW_CPU_DISPATCH
+	if (n_seg == 1 && mg_lchain_fill(km, max_dist_x, max_dist_y, bw, max_skip, max_iter, chn_pen_gap, chn_pen_skip, is_cdna, n, a, f, p, v, t))
+		i = n;
+	else i = 0;
+#else
+	i = 0;
+#endif
+	for (max_ii = -1; i < n; ++i) {
 		int64_t max_j = -1, end_j;
 		int32_t max_f = a[i].y>>32&0xff, n_skip = 0;
 		while (st < i && (a[i].x>>32 != a[st].x>>32 || a[i].x > a[st].x + max_dist_x)) ++st;

@@ -1,6 +1,7 @@
 #ifdef KSW_CPU_DISPATCH
 #include <stdlib.h>
 #include "ksw2.h"
+#include "minimap.h"
 
 #define SIMD_SSE     0x1
 #define SIMD_SSE2    0x2
@@ -11,6 +12,7 @@
 #define SIMD_AVX     0x40
 #define SIMD_AVX2    0x80
 #define SIMD_AVX512F 0x100
+#define SIMD_AVX512BW 0x200
 
 #ifndef _MSC_VER
 // adapted from https://github.com/01org/linux-sgx/blob/master/common/inc/internal/linux/cpuid_gnu.h
@@ -30,9 +32,21 @@ void __cpuidex(int cpuid[4], int func_id, int subfunc_id)
 
 static int ksw_simd = -1;
 
+static unsigned x86_xcr0(void) // vector registers that the OS saves; only call this if CPUID reports OSXSAVE
+{
+#ifdef _MSC_VER
+	return (unsigned)_xgetbv(0);
+#else
+	unsigned lo, hi;
+	__asm__ volatile (".byte 0x0f, 0x01, 0xd0" : "=a" (lo), "=d" (hi) : "c" (0)); // xgetbv, for old assemblers
+	return lo;
+#endif
+}
+
 static int x86_simd(void)
 {
 	int flag = 0, cpuid[4], max_id;
+	unsigned xcr0 = 0;
 	__cpuidex(cpuid, 0, 0);
 	max_id = cpuid[0];
 	if (max_id == 0) return 0;
@@ -44,10 +58,12 @@ static int x86_simd(void)
 	if (cpuid[2]>>19&1) flag |= SIMD_SSE4_1;
 	if (cpuid[2]>>20&1) flag |= SIMD_SSE4_2;
 	if (cpuid[2]>>28&1) flag |= SIMD_AVX;
+	if (cpuid[2]>>27&1) xcr0 = x86_xcr0();
 	if (max_id >= 7) {
 		__cpuidex(cpuid, 7, 0);
-		if (cpuid[1]>>5 &1) flag |= SIMD_AVX2;
-		if (cpuid[1]>>16&1) flag |= SIMD_AVX512F;
+		if ((cpuid[1]>>5 &1) && (xcr0&0x06) == 0x06) flag |= SIMD_AVX2;
+		if ((cpuid[1]>>16&1) && (xcr0&0xe6) == 0xe6) flag |= SIMD_AVX512F;
+		if ((cpuid[1]>>30&1) && (flag&SIMD_AVX512F)) flag |= SIMD_AVX512BW;
 	}
 	return flag;
 }
@@ -92,5 +108,21 @@ void ksw_exts2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	else if (ksw_simd & SIMD_SSE2)
 		ksw_exts2_sse2(km, qlen, query, tlen, target, m, mat, q, e, q2, noncan, zdrop, end_bonus, junc_bonus, junc_pen, flag, junc, ez);
 	else abort();
+}
+
+int mg_lchain_fill(void *km, int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, float chn_pen_gap, float chn_pen_skip, int is_cdna,
+				   int64_t n, const mm128_t *a, int32_t *f, int64_t *p, int32_t *v, int32_t *t)
+{
+	extern void mg_lchain_fill_avx2(void *km, int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, float chn_pen_gap, float chn_pen_skip, int is_cdna,
+				   int64_t n, const mm128_t *a, int32_t *f, int64_t *p, int32_t *v, int32_t *t);
+	extern void mg_lchain_fill_avx512(void *km, int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, float chn_pen_gap, float chn_pen_skip, int is_cdna,
+				   int64_t n, const mm128_t *a, int32_t *f, int64_t *p, int32_t *v, int32_t *t);
+	if (ksw_simd < 0) ksw_simd = x86_simd();
+	if (ksw_simd & SIMD_AVX512BW)
+		mg_lchain_fill_avx512(km, max_dist_x, max_dist_y, bw, max_skip, max_iter, chn_pen_gap, chn_pen_skip, is_cdna, n, a, f, p, v, t);
+	else if (ksw_simd & SIMD_AVX2)
+		mg_lchain_fill_avx2(km, max_dist_x, max_dist_y, bw, max_skip, max_iter, chn_pen_gap, chn_pen_skip, is_cdna, n, a, f, p, v, t);
+	else return 0;
+	return 1;
 }
 #endif

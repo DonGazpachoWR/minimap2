@@ -14,7 +14,7 @@ endif
 
 ifeq ($(arm_neon),) # if arm_neon is not defined
 ifeq ($(sse2only),) # if sse2only is not defined
-	OBJS+=ksw2_extz2_sse41.o ksw2_extd2_sse41.o ksw2_exts2_sse41.o ksw2_extz2_sse2.o ksw2_extd2_sse2.o ksw2_exts2_sse2.o ksw2_dispatch.o
+	OBJS+=ksw2_extz2_sse41.o ksw2_extd2_sse41.o ksw2_exts2_sse41.o ksw2_extz2_sse2.o ksw2_extd2_sse2.o ksw2_exts2_sse2.o lchain_avx2.o lchain_avx512.o ksw2_dispatch.o
 else                # if sse2only is defined
 	OBJS+=ksw2_extz2_sse.o ksw2_extd2_sse.o ksw2_exts2_sse.o
 endif
@@ -85,7 +85,19 @@ ksw2_exts2_sse41.o:ksw2_exts2_sse.c ksw2.h kalloc.h
 ksw2_exts2_sse2.o:ksw2_exts2_sse.c ksw2.h kalloc.h
 		$(CC) -c $(CFLAGS) -msse2 -mno-sse4.1 $(CPPFLAGS) -DKSW_CPU_DISPATCH -DKSW_SSE2_ONLY $(INCLUDES) $< -o $@
 
-ksw2_dispatch.o:ksw2_dispatch.c ksw2.h
+ifeq ($(arm_neon)$(sse2only),) # otherwise, there is no dispatch
+lchain.o:lchain.c
+		$(CC) -c $(CFLAGS) $(CPPFLAGS) -DKSW_CPU_DISPATCH $(INCLUDES) $< -o $@
+endif
+
+# without contraction, as a fused multiply-add rounds the chaining scores in a different way
+lchain_avx2.o:lchain_simd.c mmpriv.h kalloc.h
+		$(CC) -c $(CFLAGS) -mavx2 -ffp-contract=off $(CPPFLAGS) $(INCLUDES) $< -o $@
+
+lchain_avx512.o:lchain_simd.c mmpriv.h kalloc.h
+		$(CC) -c $(CFLAGS) -mavx512bw -ffp-contract=off $(CPPFLAGS) $(INCLUDES) $< -o $@
+
+ksw2_dispatch.o:ksw2_dispatch.c ksw2.h minimap.h
 		$(CC) -c $(CFLAGS) -msse4.1 $(CPPFLAGS) -DKSW_CPU_DISPATCH $(INCLUDES) $< -o $@
 
 # NEON-specific targets on ARM
